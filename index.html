@@ -1245,7 +1245,17 @@ Rules:
       const { data, error } = await supabaseClient.rpc("submit_manual_emails", { p_company_id: row.company_id, p_emails: emails, p_worker: worker });
       if (error) { await supabaseClient.rpc("release_email_lead", { p_company_id: row.company_id }); lines.push({ domain: row.domain, msg: "ERROR: " + error.message }); continue; }
       const dups = (data && data.duplicates) || [];
-      lines.push({ domain: row.domain, msg: `saved ${data.saved} email(s)${dups.length ? ` (${dups.length} already seen before, skipped)` : ""}` });
+      // Real dead end found 2026-12-03: saved=0 with every duplicate on THIS same lead means the email was
+      // already found and saved before (usually reverted to no_email/needs_review by a transient verification
+      // timeout, not a real problem) — re-pasting the same correct email then did nothing, leaving the lead
+      // stuck claimed and unchanged. Re-queue it into the normal verification retry loop instead of leaving
+      // it in limbo; a genuinely new duplicate (different lead) still just shows the old message.
+      if (data.saved === 0 && dups.length > 0 && dups.every((d) => d.same_lead)) {
+        await supabaseClient.rpc("requeue_for_manual_verification", { p_company_id: row.company_id });
+        lines.push({ domain: row.domain, msg: `already found earlier — re-queued for verification (not a new find)` });
+      } else {
+        lines.push({ domain: row.domain, msg: `saved ${data.saved} email(s)${dups.length ? ` (${dups.length} already seen before, skipped)` : ""}` });
+      }
     }
     document.getElementById("bulkResults").innerHTML =
       (unmatchedLines ? `<div class="why">⚠ ${unmatchedLines} pasted line(s) didn't start with a number (like "3." or "3/") and were ignored — nothing was saved from them. Check your paste if that wasn't expected.</div>` : "") +
